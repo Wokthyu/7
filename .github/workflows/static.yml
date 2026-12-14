@@ -34,10 +34,57 @@ jobs:
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Prepare website and downloadable PWA
+        env:
+          CHRONOMATRYCA_API_BASE_URL: ${{ vars.CHRONOMATRYCA_API_BASE_URL }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          PAGES_CUSTOM_DOMAIN: ${{ vars.PAGES_CUSTOM_DOMAIN }}
+          BUILD_VERSION: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           mkdir -p public/downloads
           cp -R site/. public/
-          (cd site && zip -qr ../public/downloads/Chronomatryca-PWA.zip .)
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          api_base_url = os.environ.get("CHRONOMATRYCA_API_BASE_URL", "").strip().rstrip("/")
+          parsed_api_url = urlsplit(api_base_url)
+          if api_base_url and (
+              parsed_api_url.scheme != "https"
+              or not parsed_api_url.netloc
+              or parsed_api_url.path not in ("", "/")
+              or parsed_api_url.query
+              or parsed_api_url.fragment
+          ):
+              raise SystemExit("CHRONOMATRYCA_API_BASE_URL must be an HTTPS URL.")
+          config = {
+              "apiBaseUrl": api_base_url,
+              "googleClientId": os.environ.get("GOOGLE_CLIENT_ID", "").strip(),
+          }
+          custom_domain = os.environ.get("PAGES_CUSTOM_DOMAIN", "").strip().lower()
+          if custom_domain:
+              label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+              if len(custom_domain) > 253 or not re.fullmatch(rf"{label}(?:\.{label})*", custom_domain):
+                  raise SystemExit("PAGES_CUSTOM_DOMAIN must be a hostname only.")
+              Path("public/CNAME").write_text(custom_domain + "\n", encoding="utf-8")
+          Path("public/api-config.js").write_text(
+              "window.CHRONOMATRYCA_CONFIG = "
+              + json.dumps(config, ensure_ascii=True)
+              + ";\n",
+              encoding="utf-8",
+          )
+          worker = Path("public/service-worker.js")
+          source = worker.read_text(encoding="utf-8")
+          old_cache_name = 'const CACHE_NAME = "chronomatryca-24-7-v2";'
+          if old_cache_name not in source:
+              raise SystemExit("Could not locate the service worker cache version.")
+          new_cache_name = f'const CACHE_NAME = "chronomatryca-{os.environ["BUILD_VERSION"]}";'
+          source = source.replace(old_cache_name, new_cache_name)
+          worker.write_text(source, encoding="utf-8")
+          PY
+          (cd public && zip -qr downloads/Chronomatryca-PWA.zip . -x downloads/Chronomatryca-PWA.zip)
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:

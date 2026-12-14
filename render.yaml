@@ -18,9 +18,11 @@ services:
       - key: ADMIN_API_TOKEN
         sync: false
       - key: ALLOWED_ORIGINS
-        value: https://wokthyu.github.io
+        value: https://wokthyu.github.io,https://www.ahmed24.com
       - key: GEMINI_MODEL
         value: gemini-2.5-flash
+      - key: NODE_ENV
+        value: production
 databases:
   - name: chronomatryca-data
     databaseName: chronomatryca

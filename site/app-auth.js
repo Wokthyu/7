@@ -17,7 +17,9 @@
     async function readJson(response) {
         const body = await response.json().catch(() => ({}));
         if (!response.ok) {
-            throw new Error(body.error || `Błąd serwera (${response.status}).`);
+            const error = new Error(body.error || `Błąd serwera (${response.status}).`);
+            error.status = response.status;
+            throw error;
         }
         return body;
     }
@@ -73,7 +75,7 @@
             window.dispatchEvent(new Event("chronomatryca:authchange"));
             return true;
         } catch (error) {
-            if (/401|403/.test(error.message)) {
+            if (error.status === 401 || error.status === 403) {
                 sessionStorage.removeItem(sessionKey);
                 user = null;
                 hasPro = false;
@@ -217,11 +219,22 @@
     }
 
     async function signOut() {
+        let logoutError = null;
+        if (getToken() && apiBaseUrl) {
+            try {
+                await readJson(await apiFetch("/api/auth/logout", { method: "POST" }));
+            } catch (error) {
+                logoutError = error;
+            }
+        }
         sessionStorage.removeItem(sessionKey);
         user = null;
         hasPro = false;
         if (window.google?.accounts?.id) window.google.accounts.id.disableAutoSelect();
         await refreshAccount();
+        if (logoutError) {
+            setStatus("accountStatus", `Wylogowano z tej przeglądarki, ale serwer nie potwierdził unieważnienia sesji: ${logoutError.message}`);
+        }
     }
 
     window.CHRONOMATRYCA_AUTH = {

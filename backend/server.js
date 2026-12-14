@@ -90,14 +90,25 @@ function safeEqual(left, right) {
     return leftBuffer.length === rightBuffer.length && crypto.timingSafeEqual(leftBuffer, rightBuffer);
 }
 
-function createApp({ pool, googleClient, googleClientId, allowedOrigins, geminiApiKey, geminiModel }) {
+function createApp({
+    pool,
+    googleClient,
+    googleClientId,
+    allowedOrigins,
+    geminiApiKey,
+    geminiModel,
+    adminApiToken = ""
+}) {
     const app = express();
     const origins = new Set(allowedOrigins);
 
     app.disable("x-powered-by");
     app.set("trust proxy", 1);
     app.use(helmet());
-    app.use(express.json({ limit: "600kb", strict: true }));
+    app.use((_req, res, next) => {
+        res.setHeader("Cache-Control", "no-store");
+        next();
+    });
     app.use((req, res, next) => {
         const origin = req.get("Origin");
         if (origin) {
@@ -112,6 +123,7 @@ function createApp({ pool, googleClient, googleClientId, allowedOrigins, geminiA
         if (req.method === "OPTIONS") return res.sendStatus(204);
         next();
     });
+    app.use(express.json({ limit: "4mb", strict: true }));
 
     const requireAuth = asyncRoute(async (req, res, next) => {
         const match = /^Bearer ([A-Za-z0-9_-]{40,100})$/i.exec(req.get("Authorization") || "");
@@ -145,7 +157,7 @@ function createApp({ pool, googleClient, googleClientId, allowedOrigins, geminiA
     };
 
     const requireAdmin = (req, res, next) => {
-        const expected = process.env.ADMIN_API_TOKEN;
+        const expected = adminApiToken;
         const provided = /^Bearer (.+)$/i.exec(req.get("Authorization") || "")?.[1] || "";
         if (!expected) return res.status(503).json({ error: "Administracja nie jest skonfigurowana." });
         if (!safeEqual(provided, expected)) return res.status(401).json({ error: "Brak uprawnień administratora." });
@@ -271,7 +283,12 @@ function createApp({ pool, googleClient, googleClientId, allowedOrigins, geminiA
             return res.status(502).json({ error: message });
         }
 
-        const result = await response.json();
+        let result;
+        try {
+            result = await response.json();
+        } catch (_error) {
+            return res.status(502).json({ error: "Gemini API zwróciło nieprawidłową odpowiedź." });
+        }
         const candidate = result.candidates?.[0];
         if (!candidate || (candidate.finishReason && !["STOP", "FINISH_REASON_UNSPECIFIED"].includes(candidate.finishReason))) {
             return res.status(502).json({ error: "Gemini API nie zwróciło kompletnej odpowiedzi." });
@@ -421,12 +438,96 @@ function createApp({ pool, googleClient, googleClientId, allowedOrigins, geminiA
         }
     }));
 
+    app.post("/api/admin/pro-requests/:requestId/deny", requireAdmin, asyncRoute(async (req, res) => {
+        const client = await pool.connect();
+        try {
+            await client.query("BEGIN");
+            const requestResult = await client.query(
+                `SELECT r.id, r.status, u.email
+                 FROM pro_requests r
+                 JOIN app_users u ON u.id = r.user_id
+                 WHERE r.id = $1
+                 FOR UPDATE OF r`,
+                [req.params.requestId]
+            );
+            const paymentRequest = requestResult.rows[0];
+            if (!paymentRequest) {
+                await client.query("ROLLBACK");
+                return res.status(404).json({ error: "Nie znaleziono zgłoszenia." });
+            }
+            if (paymentRequest.status !== "pending") {
+                await client.query("ROLLBACK");
+                return res.status(409).json({ error: "Zgłoszenie zostało już rozpatrzone." });
+            }
+            await client.query(
+                `UPDATE pro_requests SET status = 'denied' WHERE id = $1`,
+                [paymentRequest.id]
+            );
+            await client.query("COMMIT");
+            res.json({ requestId: paymentRequest.id, email: paymentRequest.email, status: "denied" });
+        } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+        } finally {
+            client.release();
+        }
+    }));
+
+    app.post("/api/admin/pro-requests/:requestId/reissue", requireAdmin, asyncRoute(async (req, res) => {
+        const client = await pool.connect();
+        try {
+            await client.query("BEGIN");
+            const requestResult = await client.query(
+                `SELECT r.id, r.status, u.email, c.code_hash, c.redeemed_at
+                 FROM pro_requests r
+                 JOIN app_users u ON u.id = r.user_id
+                 JOIN pro_codes c ON c.request_id = r.id
+                 WHERE r.id = $1
+                 FOR UPDATE OF r, c`,
+                [req.params.requestId]
+            );
+            const paymentRequest = requestResult.rows[0];
+            if (!paymentRequest) {
+                await client.query("ROLLBACK");
+                return res.status(404).json({ error: "Nie znaleziono wystawionego kodu." });
+            }
+            if (paymentRequest.status !== "confirmed") {
+                await client.query("ROLLBACK");
+                return res.status(409).json({ error: "Można ponownie wydać kod tylko dla potwierdzonego przelewu." });
+            }
+            if (paymentRequest.redeemed_at) {
+                await client.query("ROLLBACK");
+                return res.status(409).json({ error: "Kod został już wykorzystany." });
+            }
+            const code = crypto.randomBytes(18).toString("base64url").toUpperCase();
+            await client.query(
+                `UPDATE pro_codes SET code_hash = $1, created_at = NOW()
+                 WHERE request_id = $2 AND redeemed_at IS NULL`,
+                [hash(code), paymentRequest.id]
+            );
+            await client.query("COMMIT");
+            res.setHeader("Cache-Control", "no-store");
+            res.json({ requestId: paymentRequest.id, email: paymentRequest.email, code });
+        } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+        } finally {
+            client.release();
+        }
+    }));
+
     app.use((req, res) => res.status(404).json({ error: "Nie znaleziono endpointu API." }));
     app.use((error, _req, res, _next) => {
         console.error(`API request failed: ${error.message}`);
         const status = Number(error.status || error.statusCode);
         res.status(status >= 400 && status < 500 ? status : 500)
-            .json({ error: status === 413 ? "Żądanie jest zbyt duże." : "Wystąpił błąd serwera." });
+            .json({
+                error: status === 413
+                    ? "Żądanie jest zbyt duże."
+                    : status === 400
+                        ? "Nieprawidłowe żądanie JSON."
+                        : "Wystąpił błąd serwera."
+            });
     });
     return app;
 }
@@ -453,7 +554,8 @@ async function start() {
             .map(origin => origin.trim())
             .filter(Boolean),
         geminiApiKey: process.env.GEMINI_API_KEY || "",
-        geminiModel: process.env.GEMINI_MODEL || "gemini-2.5-flash"
+        geminiModel: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+        adminApiToken: process.env.ADMIN_API_TOKEN || ""
     });
     const server = app.listen(PORT, "0.0.0.0", () => {
         console.log(`Chronomatryca API listening on port ${PORT}.`);
