@@ -9,6 +9,7 @@ app.use(express.json({ limit: "1mb" }));
 
 const allowedOrigins = new Set([
   "https://wokthyu.github.io",
+  "https://foxiu.github.io",
   "http://localhost:3000",
   "http://127.0.0.1:5500"
 ]);
