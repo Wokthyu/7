@@ -92,6 +92,7 @@
 
     <meta name="theme-color" content="#1c1917" />
     <meta name="description" content="Chronomatryca 24/7 — interaktywna matryca czasu i słów-kluczy." />
+    <meta name="chrono-build" content="2026-12-14-github-api-fix" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
     <link rel="apple-touch-icon" href="./icons/icon-192.png" />
@@ -1454,7 +1455,10 @@
          * z wykładniczym wycofywaniem (backoff), aby zwrócić jedno spójne, konkretne zdanie.
          */
         async function fetchCoherentSentenceFromGemini(promptText) {
-            const apiUrl = 'https://chronomatryca.onrender.com/api/gemini';
+            const apiCandidates = [
+                'https://chronomatryca.onrender.com/api/gemini',
+                'https://chronometryka.onrender.com/api/gemini'
+            ];
             const langMap = {
                 pl: 'polskim',
                 en: 'angielskim',
@@ -1473,40 +1477,46 @@
                 contents: [{ parts: [{ text: promptText }] }]
             };
 
-            const delaysMs = [800, 1600, 3200];
-            for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
-                try {
-                    const response = await fetch(apiUrl, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(payload)
-                    });
+            const delaysMs = [800, 1600];
+            for (const apiUrl of apiCandidates) {
+                for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+                    try {
+                        const controller = new AbortController();
+                        const timeoutId = setTimeout(() => controller.abort(), 12000);
+                        const response = await fetch(apiUrl, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload),
+                            signal: controller.signal
+                        });
+                        clearTimeout(timeoutId);
 
-                    if (!response.ok) {
-                        if ((response.status === 429 || response.status >= 500) && attempt < delaysMs.length) {
+                        if (!response.ok) {
+                            if ((response.status === 429 || response.status >= 500) && attempt < delaysMs.length) {
+                                await new Promise(resolve => setTimeout(resolve, delaysMs[attempt]));
+                                continue;
+                            }
+                            break;
+                        }
+
+                        const data = await response.json();
+                        const candidateText =
+                            data?.text ||
+                            data?.response ||
+                            data?.reply ||
+                            data?.result ||
+                            data?.candidates?.[0]?.content?.parts?.[0]?.text;
+                        if (typeof candidateText === 'string' && candidateText.trim()) {
+                            return candidateText.trim().replace(/\s+/g, ' ');
+                        }
+                        break;
+                    } catch (_err) {
+                        if (attempt < delaysMs.length) {
                             await new Promise(resolve => setTimeout(resolve, delaysMs[attempt]));
                             continue;
                         }
-                        return null;
+                        break;
                     }
-
-                    const data = await response.json();
-                    const candidateText =
-                        data?.text ||
-                        data?.response ||
-                        data?.reply ||
-                        data?.result ||
-                        data?.candidates?.[0]?.content?.parts?.[0]?.text;
-                    if (typeof candidateText === 'string' && candidateText.trim()) {
-                        return candidateText.trim().replace(/\s+/g, ' ');
-                    }
-                    return null;
-                } catch (_err) {
-                    if (attempt < delaysMs.length) {
-                        await new Promise(resolve => setTimeout(resolve, delaysMs[attempt]));
-                        continue;
-                    }
-                    return null;
                 }
             }
             return null;
