@@ -13,6 +13,10 @@ function hash(value) {
     return crypto.createHash("sha256").update(value).digest("hex");
 }
 
+function hashClientIp(ip, secret) {
+    return crypto.createHmac("sha256", secret).update(String(ip || "unknown")).digest("hex");
+}
+
 function validateMatrixData(matrixData) {
     if (!Array.isArray(matrixData) || matrixData.length !== 36) return false;
     return matrixData.every((sheet, sheetIndex) =>
@@ -77,6 +81,14 @@ function createSchema(pool) {
             request_count INTEGER NOT NULL CHECK (request_count > 0),
             PRIMARY KEY (user_id, window_start)
         );
+        CREATE TABLE IF NOT EXISTS gemini_public_usage (
+            client_key TEXT NOT NULL,
+            window_start TIMESTAMPTZ NOT NULL,
+            request_count INTEGER NOT NULL CHECK (request_count > 0),
+            PRIMARY KEY (client_key, window_start)
+        );
+        CREATE INDEX IF NOT EXISTS gemini_public_usage_window_idx
+            ON gemini_public_usage(window_start);
     `);
 }
 
@@ -97,10 +109,12 @@ function createApp({
     allowedOrigins,
     geminiApiKey,
     geminiModel,
+    geminiFetch = globalThis.fetch,
     adminApiToken = ""
 }) {
     const app = express();
     const origins = new Set(allowedOrigins);
+    let lastGeminiUsageCleanup = 0;
 
     app.disable("x-powered-by");
     app.set("trust proxy", 1);
@@ -228,29 +242,37 @@ function createApp({
         res.json({ ok: true });
     }));
 
-    app.post("/api/generate", requireAuth, asyncRoute(async (req, res) => {
+    app.post("/api/generate", asyncRoute(async (req, res) => {
         const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
         if (!prompt || prompt.length > 28000) {
             return res.status(400).json({ error: "Podpowiedź musi zawierać od 1 do 28000 znaków." });
         }
         if (!geminiApiKey) return res.status(503).json({ error: "Gemini API nie jest skonfigurowane." });
 
+        if (Date.now() - lastGeminiUsageCleanup >= 60 * 60 * 1000) {
+            lastGeminiUsageCleanup = Date.now();
+            await pool.query(
+                "DELETE FROM gemini_public_usage WHERE window_start < date_trunc('hour', NOW()) - INTERVAL '24 hours'"
+            );
+        }
+
+        const clientKey = hashClientIp(req.ip, geminiApiKey);
         const usageResult = await pool.query(
-            `INSERT INTO gemini_usage (user_id, window_start, request_count)
+            `INSERT INTO gemini_public_usage (client_key, window_start, request_count)
              VALUES ($1, date_trunc('hour', NOW()), 1)
-             ON CONFLICT (user_id, window_start)
-             DO UPDATE SET request_count = gemini_usage.request_count + 1
-             WHERE gemini_usage.request_count < $2
+             ON CONFLICT (client_key, window_start)
+             DO UPDATE SET request_count = gemini_public_usage.request_count + 1
+             WHERE gemini_public_usage.request_count < $2
              RETURNING request_count`,
-            [req.auth.user.id, MAX_GEMINI_REQUESTS_PER_HOUR]
+            [clientKey, MAX_GEMINI_REQUESTS_PER_HOUR]
         );
         if (!usageResult.rowCount) {
-            return res.status(429).json({ error: "Osiągnięto limit 30 zapytań Gemini na godzinę dla tego konta." });
+            return res.status(429).json({ error: "Osiągnięto limit 30 zapytań Gemini na godzinę dla tego adresu sieciowego." });
         }
 
         let response;
         try {
-            response = await fetch(
+            response = await geminiFetch(
                 `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`,
                 {
                     method: "POST",

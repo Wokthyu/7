@@ -56,6 +56,73 @@ test("Google sign-in fails closed when OAuth is not configured", async t => {
     assert.equal(response.status, 503);
 });
 
+test("Gemini can be used without sign-in and keeps the anonymous IP limit in PostgreSQL", async t => {
+    let geminiRequests = 0;
+    let clientKey;
+    const app = createTestApp({
+        geminiApiKey: "server-only-test-key",
+        pool: {
+            async query(sql, values) {
+                if (sql.includes("INSERT INTO gemini_public_usage")) {
+                    clientKey = values[0];
+                    return { rows: [{ request_count: 1 }], rowCount: 1 };
+                }
+                return { rows: [], rowCount: 0 };
+            }
+        },
+        geminiFetch: async (_url, options) => {
+            geminiRequests += 1;
+            assert.equal(options.headers["x-goog-api-key"], "server-only-test-key");
+            return {
+                ok: true,
+                json: async () => ({
+                    candidates: [{ content: { parts: [{ text: "Odpowiedź Gemini." }] } }]
+                })
+            };
+        }
+    });
+    const baseUrl = await withServer(t, app);
+    const response = await fetch(`${baseUrl}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Pomóż mi zaplanować dzień." })
+    });
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { text: "Odpowiedź Gemini." });
+    assert.equal(geminiRequests, 1);
+    assert.match(clientKey, /^[a-f0-9]{64}$/);
+    assert.notEqual(clientKey, "127.0.0.1");
+});
+
+test("Gemini rejects anonymous requests after the hourly IP limit without calling Gemini", async t => {
+    let geminiRequests = 0;
+    const app = createTestApp({
+        geminiApiKey: "server-only-test-key",
+        pool: {
+            async query(sql) {
+                if (sql.includes("INSERT INTO gemini_public_usage")) {
+                    return { rows: [], rowCount: 0 };
+                }
+                return { rows: [], rowCount: 0 };
+            }
+        },
+        geminiFetch: async () => {
+            geminiRequests += 1;
+            throw new Error("Should not call Gemini after limit");
+        }
+    });
+    const baseUrl = await withServer(t, app);
+    const response = await fetch(`${baseUrl}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Prośba o odpowiedź." })
+    });
+
+    assert.equal(response.status, 429);
+    assert.equal(geminiRequests, 0);
+});
+
 test("CORS accepts the configured custom domain and rejects other origins", async t => {
     const baseUrl = await withServer(t, createTestApp());
     const accepted = await fetch(`${baseUrl}/api/status`, {

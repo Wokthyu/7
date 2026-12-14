@@ -45,12 +45,12 @@
         if (signedInPanel) signedInPanel.classList.toggle("hidden", !user);
         if (signInButton) signInButton.classList.toggle("hidden", Boolean(user));
         if (email) email.textContent = user ? user.email : "";
-        if (openButton) openButton.textContent = user ? "Konto Google" : "Zaloguj Google";
+        if (openButton) openButton.textContent = user ? "Konto" : "Zaloguj";
     }
 
     async function refreshAccount() {
         if (!apiBaseUrl) {
-            setStatus("accountStatus", "Logowanie i Gemini będą dostępne po skonfigurowaniu serwera.");
+            setStatus("accountStatus", "Gemini działa bez logowania po skonfigurowaniu serwera. Konto służy wyłącznie do synchronizacji Pro.");
             renderAccount();
             window.dispatchEvent(new Event("chronomatryca:authchange"));
             return false;
@@ -59,7 +59,7 @@
         if (!token) {
             user = null;
             hasPro = false;
-            setStatus("accountStatus", "Zaloguj się przez Google, aby korzystać z Gemini.");
+            setStatus("accountStatus", "Gemini jest dostępne bez logowania. Zaloguj się tylko wtedy, gdy chcesz używać synchronizacji Pro.");
             renderAccount();
             window.dispatchEvent(new Event("chronomatryca:authchange"));
             return false;
@@ -69,8 +69,8 @@
             user = result.user;
             hasPro = result.isPro === true;
             setStatus("accountStatus", hasPro
-                ? "Konto Google połączone. Dostęp Pro jest aktywny."
-                : "Konto Google połączone. Gemini jest dostępne; własne dane wymagają dostępu Pro.");
+                ? "Konto połączone. Synchronizacja Pro jest aktywna; Gemini działa dla wszystkich."
+                : "Konto połączone. Gemini działa dla wszystkich; synchronizacja Pro jest opcjonalna.");
             renderAccount();
             window.dispatchEvent(new Event("chronomatryca:authchange"));
             return true;
@@ -109,7 +109,7 @@
 
     function renderGoogleButton() {
         if (!googleClientId) {
-            setStatus("accountStatus", "Logowanie Google wymaga skonfigurowania publicznego identyfikatora OAuth.");
+            setStatus("accountStatus", "Logowanie wymaga skonfigurowania publicznego identyfikatora OAuth.");
             return;
         }
         if (!window.google?.accounts?.id || !document.getElementById("googleSignInButton")) return;
@@ -156,14 +156,6 @@
         setStatus("proAccessStatus", message);
     }
 
-    async function requirePro() {
-        if (hasPro && getToken()) return true;
-        openProModal(user
-            ? "Własne dane wymagają jednorazowego dostępu Pro i potwierdzonego kodu."
-            : "Najpierw zaloguj się przez Google. Po opłaceniu właściciel ręcznie potwierdzi przelew i przekaże kod.");
-        return false;
-    }
-
     async function loadUserData() {
         const result = await readJson(await apiFetch("/api/pro/data", { cache: "no-store" }));
         return result.matrixData;
@@ -179,7 +171,7 @@
     async function requestPayment() {
         if (!user) {
             openAccountModal();
-            setStatus("proAccessStatus", "Zaloguj się przez Google przed zgłoszeniem przelewu.");
+            setStatus("proAccessStatus", "Zaloguj się przed zgłoszeniem synchronizacji Pro.");
             return;
         }
         try {
@@ -196,7 +188,7 @@
     async function redeemCode() {
         if (!user) {
             openAccountModal();
-            setStatus("proAccessStatus", "Zaloguj się na konto Google, dla którego ma być aktywowany dostęp.");
+            setStatus("proAccessStatus", "Zaloguj się na konto, dla którego ma być aktywowana synchronizacja Pro.");
             return;
         }
         const input = document.getElementById("proUnlockCodeInput");
@@ -249,7 +241,6 @@
         redeemCode,
         renderGoogleButton,
         requestPayment,
-        requirePro,
         saveUserData,
         signOut
     };
