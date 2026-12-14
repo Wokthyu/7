@@ -22,24 +22,35 @@ istnieje, więc domeny nie można jeszcze bezpiecznie aktywować ani potwierdzi�
 jej własności. Po opublikowaniu kodu adresem zapasowym będzie
 <https://wokthyu.github.io/7/>.
 
-## API Gemini i Google na Render
+## Bezpłatne API Gemini na Render
 
-`render.yaml` opisuje usługę Node i bazę PostgreSQL. Uruchomienie blueprintu
-utworzy zasoby i może generować opłaty; nie zostało wykonane. Trwała baza jest
-wymagana dla limitów zapytań Gemini, kont, sesji, zgłoszeń, kodów i danych
-synchronizowanych przez Pro.
+Domyślny `render.yaml` (tak samo jak `render-gemini-free.yaml`) definiuje
+wyłącznie usługę Web Service w planie Free; nie tworzy bazy, logowania ani
+funkcji Pro/Stripe. Usługa nie została utworzona ani wdrożona. W Render ustaw
+`GEMINI_API_KEY` jako sekret. Klucz pozostaje po stronie serwera.
 
-W Google Cloud utwórz klienta OAuth typu Web. Dodaj dozwolone źródła
-JavaScript `https://www.ahmed24.com` i `https://wokthyu.github.io`, a domenę
-`ahmed24.com` zweryfikuj zgodnie z wymaganiami Google. Ustaw ten sam publiczny
-`GOOGLE_CLIENT_ID` jako zmienną GitHub Actions i zmienną Render.
+Po wdrożeniu ustaw zmienną repozytorium GitHub Actions
+`CHRONOMATRYCA_API_BASE_URL` na bazowy adres HTTPS usługi Render i ponownie
+uruchom workflow Pages. `backend/.env.example` zawiera tylko nazwy zmiennych i
+placeholdery — nie umieszczaj tam prawdziwych kluczy.
 
-Po utworzeniu API na Render ustaw zmienną GitHub Actions
-`CHRONOMATRYCA_API_BASE_URL` na jego bazowy adres HTTPS. Ustaw w Render
-`GEMINI_API_KEY` oraz `ADMIN_API_TOKEN` jako sekrety; `DATABASE_URL` jest
-połączony z bazą przez blueprint. Sekrety przechowuj wyłącznie w ustawieniach
-Render, nigdy w repozytorium ani konfiguracji frontendowej.
-`backend/.env.example` zawiera wyłącznie nazwy zmiennych i placeholdery.
+Usługa nie tworzy bazy ani kont użytkowników i nie obsługuje synchronizacji
+Pro/Stripe. Limit to 10 zapytań na adres na godzinę i jest przechowywany tylko
+w pamięci procesu, więc zeruje się po restarcie lub uśpieniu. Darmowy Render
+może usypiać usługę; limity Gemini zależą od modelu, konta i aktualnych zasad
+Google AI Studio. Limity Render mogą zawiesić usługę lub powodować opłaty
+zgodnie z ustawieniami konta.
+
+## Pełny backend: synchronizacja Pro i płatności
+
+`backend/server.js` obsługuje konta, synchronizację danych Pro i Stripe, ale
+wymaga PostgreSQL. Ta konfiguracja nie jest domyślnym Blueprintem i może
+generować opłaty; w tym zadaniu nie utworzono ani nie wdrożono tych zasobów.
+Pełny backend wymaga osobnego skonfigurowania `DATABASE_URL`,
+`GOOGLE_CLIENT_ID` i `ADMIN_API_TOKEN` w Render. Klient OAuth typu Web w Google
+Cloud musi dopuszczać źródła `https://www.ahmed24.com` i
+`https://wokthyu.github.io`; `GOOGLE_CLIENT_ID` należy też ustawić jako zmienną
+GitHub Actions. Sekrety przechowuj wyłącznie w ustawieniach dostawcy.
 
 ## Płatność Stripe
 

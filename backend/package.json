@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "node server.js",
+    "start:gemini-free": "node gemini-free-server.js",
     "test": "node --test"
   },
   "dependencies": {
