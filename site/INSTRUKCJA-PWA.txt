@@ -1,0 +1,25 @@
+CHRONOMATRYCA 24/7 — APLIKACJA PWA
+==================================
+
+Ten ZIP zawiera aplikację i zasoby potrzebne do jej instalacji:
+- index.html, api-config.js i app-auth.js
+- manifest.webmanifest i service-worker.js
+- ikony 192×192 i 512×512
+
+INSTALACJA
+1. Rozpakuj ZIP.
+2. Opublikuj jego zawartość na hostingu HTTPS. Nie otwieraj index.html
+   bezpośrednio z dysku — logowanie Google i service worker wymagają HTTPS.
+3. Otwórz adres w Chrome lub innej przeglądarce obsługującej PWA.
+4. Wybierz „Zainstaluj aplikację” lub „Dodaj do ekranu głównego”.
+
+KONFIGURACJA USŁUG
+- api-config.js zawiera publiczny adres API i publiczny identyfikator klienta
+  OAuth Google. Ustaw je po skonfigurowaniu backendu.
+- Nie wpisuj klucza Gemini, tokenu administratora ani innych sekretów do tego
+  pliku ani do żadnego pliku frontendowego.
+- Bez skonfigurowanego backendu działają lokalne obliczenia matrycy; logowanie,
+  Gemini i synchronizacja danych Pro pozostają niedostępne.
+
+Tryb offline obejmuje zapisane zasoby aplikacji. Funkcje Google i Gemini
+wymagają połączenia z internetem.
