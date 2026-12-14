@@ -41,6 +41,24 @@ połączony z bazą przez blueprint. Sekrety przechowuj wyłącznie w ustawienia
 Render, nigdy w repozytorium ani konfiguracji frontendowej.
 `backend/.env.example` zawiera wyłącznie nazwy zmiennych i placeholdery.
 
+### Bezpłatny backend tylko dla Gemini
+
+Jeśli potrzebujesz wyłącznie generowania Gemini, użyj usługi z konfiguracją
+`render-gemini-free.yaml` (albo ustaw ręcznie usługę Web Service: katalog
+`backend`, komenda budowania `npm install --omit=dev`, komenda startowa
+`npm run start:gemini-free`, plan Free). Ta usługa nie tworzy bazy ani kont
+użytkowników i nie obsługuje synchronizacji Pro/Stripe. W Render ustaw sekret
+`GEMINI_API_KEY` z Google AI Studio. Klucz pozostaje po stronie serwera.
+
+Po wdrożeniu ustaw zmienną repozytorium GitHub Actions
+`CHRONOMATRYCA_API_BASE_URL` na adres HTTPS tej usługi Render i ponownie uruchom
+workflow Pages. Darmowa usługa Render może usypiać się po okresie bez ruchu;
+limit 10 zapytań na adres na godzinę jest przechowywany tylko w pamięci procesu
+i zeruje się po restarcie/usypianiu. Bezpłatny limit Gemini zależy od modelu,
+konta i aktualnych limitów Google; sprawdź warunki Google AI Studio. Bezpłatny
+plan Render ma również limity transferu i kompilacji, a przekroczenie limitów
+może zawiesić usługę lub powodować naliczenia zgodnie z ustawieniami konta.
+
 ## Płatność Stripe
 
 Zalogowany użytkownik może rozpocząć jednorazową płatność kartą za Pro przez

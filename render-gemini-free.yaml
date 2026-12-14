@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: chronomatryca-gemini-api
+    runtime: node
+    rootDir: backend
+    buildCommand: npm install --omit=dev
+    startCommand: npm run start:gemini-free
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        value: https://wokthyu.github.io,https://www.ahmed24.com
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: NODE_ENV
+        value: production
