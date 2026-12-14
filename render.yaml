@@ -17,6 +17,12 @@ services:
         sync: false
       - key: ADMIN_API_TOKEN
         sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: PUBLIC_APP_URL
+        value: https://wokthyu.github.io/7/
       - key: ALLOWED_ORIGINS
         value: https://wokthyu.github.io,https://www.ahmed24.com
       - key: GEMINI_MODEL

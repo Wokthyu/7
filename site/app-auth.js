@@ -45,12 +45,12 @@
         if (signedInPanel) signedInPanel.classList.toggle("hidden", !user);
         if (signInButton) signInButton.classList.toggle("hidden", Boolean(user));
         if (email) email.textContent = user ? user.email : "";
-        if (openButton) openButton.textContent = user ? "Konto Google" : "Zaloguj Google";
+        if (openButton) openButton.textContent = user ? "Konto" : "Zaloguj";
     }
 
     async function refreshAccount() {
         if (!apiBaseUrl) {
-            setStatus("accountStatus", "Logowanie i Gemini będą dostępne po skonfigurowaniu serwera.");
+            setStatus("accountStatus", "Gemini działa bez logowania po skonfigurowaniu serwera. Konto służy wyłącznie do synchronizacji Pro.");
             renderAccount();
             window.dispatchEvent(new Event("chronomatryca:authchange"));
             return false;
@@ -59,7 +59,7 @@
         if (!token) {
             user = null;
             hasPro = false;
-            setStatus("accountStatus", "Zaloguj się przez Google, aby korzystać z Gemini.");
+            setStatus("accountStatus", "Gemini jest dostępne bez logowania. Zaloguj się tylko wtedy, gdy chcesz używać synchronizacji Pro.");
             renderAccount();
             window.dispatchEvent(new Event("chronomatryca:authchange"));
             return false;
@@ -69,8 +69,8 @@
             user = result.user;
             hasPro = result.isPro === true;
             setStatus("accountStatus", hasPro
-                ? "Konto Google połączone. Dostęp Pro jest aktywny."
-                : "Konto Google połączone. Gemini jest dostępne; własne dane wymagają dostępu Pro.");
+                ? "Konto połączone. Synchronizacja Pro jest aktywna; Gemini działa dla wszystkich."
+                : "Konto połączone. Gemini działa dla wszystkich; synchronizacja Pro jest opcjonalna.");
             renderAccount();
             window.dispatchEvent(new Event("chronomatryca:authchange"));
             return true;
@@ -109,7 +109,7 @@
 
     function renderGoogleButton() {
         if (!googleClientId) {
-            setStatus("accountStatus", "Logowanie Google wymaga skonfigurowania publicznego identyfikatora OAuth.");
+            setStatus("accountStatus", "Logowanie wymaga skonfigurowania publicznego identyfikatora OAuth.");
             return;
         }
         if (!window.google?.accounts?.id || !document.getElementById("googleSignInButton")) return;
@@ -156,14 +156,6 @@
         setStatus("proAccessStatus", message);
     }
 
-    async function requirePro() {
-        if (hasPro && getToken()) return true;
-        openProModal(user
-            ? "Własne dane wymagają jednorazowego dostępu Pro i potwierdzonego kodu."
-            : "Najpierw zaloguj się przez Google. Po opłaceniu właściciel ręcznie potwierdzi przelew i przekaże kod.");
-        return false;
-    }
-
     async function loadUserData() {
         const result = await readJson(await apiFetch("/api/pro/data", { cache: "no-store" }));
         return result.matrixData;
@@ -179,7 +171,7 @@
     async function requestPayment() {
         if (!user) {
             openAccountModal();
-            setStatus("proAccessStatus", "Zaloguj się przez Google przed zgłoszeniem przelewu.");
+            setStatus("proAccessStatus", "Zaloguj się przed zgłoszeniem synchronizacji Pro.");
             return;
         }
         try {
@@ -193,10 +185,34 @@
         }
     }
 
+    async function startStripeCheckout() {
+        if (!user || !getToken()) {
+            openAccountModal();
+            setStatus("proAccessStatus", "Zaloguj się, aby rozpocząć bezpieczną płatność Stripe.");
+            return;
+        }
+        const button = document.getElementById("stripeProPaymentBtn");
+        if (button) button.disabled = true;
+        try {
+            const result = await readJson(await apiFetch("/api/pro/stripe-checkout", {
+                method: "POST",
+                body: JSON.stringify({})
+            }));
+            const checkoutUrl = new URL(result.url);
+            if (checkoutUrl.protocol !== "https:" || checkoutUrl.hostname !== "checkout.stripe.com") {
+                throw new Error("Serwer zwrócił nieprawidłowy adres płatności Stripe.");
+            }
+            window.location.assign(checkoutUrl.href);
+        } catch (error) {
+            setStatus("proAccessStatus", error.message);
+            if (button) button.disabled = false;
+        }
+    }
+
     async function redeemCode() {
         if (!user) {
             openAccountModal();
-            setStatus("proAccessStatus", "Zaloguj się na konto Google, dla którego ma być aktywowany dostęp.");
+            setStatus("proAccessStatus", "Zaloguj się na konto, dla którego ma być aktywowana synchronizacja Pro.");
             return;
         }
         const input = document.getElementById("proUnlockCodeInput");
@@ -249,7 +265,7 @@
         redeemCode,
         renderGoogleButton,
         requestPayment,
-        requirePro,
+        startStripeCheckout,
         saveUserData,
         signOut
     };
@@ -264,6 +280,7 @@
             document.getElementById("proAccessModal")?.classList.add("hidden");
         });
         document.getElementById("requestProPaymentBtn")?.addEventListener("click", requestPayment);
+        document.getElementById("stripeProPaymentBtn")?.addEventListener("click", startStripeCheckout);
         document.getElementById("redeemProCodeBtn")?.addEventListener("click", redeemCode);
         document.getElementById("signOutGoogleBtn")?.addEventListener("click", signOut);
         document.getElementById("openAccountFromProBtn")?.addEventListener("click", openAccountModal);
@@ -275,5 +292,28 @@
         });
         loadGoogleIdentity();
         refreshAccount();
+        const paymentReturn = new URLSearchParams(window.location.search).get("pro_payment");
+        if (paymentReturn === "success" || paymentReturn === "cancel") {
+            const returnUrl = new URL(window.location.href);
+            returnUrl.searchParams.delete("pro_payment");
+            window.history.replaceState(null, "", returnUrl);
+            openProModal();
+            if (paymentReturn === "cancel") {
+                setStatus("proAccessStatus", "Płatność Stripe została anulowana. Możesz spróbować ponownie.");
+            } else {
+                setStatus("proAccessStatus", "Płatność zakończona. Oczekuję na bezpieczne potwierdzenie Stripe…");
+                (async () => {
+                    for (let attempt = 0; attempt < 8; attempt += 1) {
+                        await refreshAccount();
+                        if (hasPro) {
+                            setStatus("proAccessStatus", "Płatność potwierdzona. Synchronizacja Pro jest aktywna.");
+                            return;
+                        }
+                        await new Promise(resolve => setTimeout(resolve, 1500));
+                    }
+                    setStatus("proAccessStatus", "Płatność oczekuje na potwierdzenie. Odśwież konto za chwilę; nie ponawiaj płatności.");
+                })();
+            }
+        }
     });
 })();

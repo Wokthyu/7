@@ -26,7 +26,8 @@ jej własności. Po opublikowaniu kodu adresem zapasowym będzie
 
 `render.yaml` opisuje usługę Node i bazę PostgreSQL. Uruchomienie blueprintu
 utworzy zasoby i może generować opłaty; nie zostało wykonane. Trwała baza jest
-wymagana dla kont, sesji, zgłoszeń, kodów i danych Pro.
+wymagana dla limitów zapytań Gemini, kont, sesji, zgłoszeń, kodów i danych
+synchronizowanych przez Pro.
 
 W Google Cloud utwórz klienta OAuth typu Web. Dodaj dozwolone źródła
 JavaScript `https://www.ahmed24.com` i `https://wokthyu.github.io`, a domenę
@@ -40,23 +41,50 @@ połączony z bazą przez blueprint. Sekrety przechowuj wyłącznie w ustawienia
 Render, nigdy w repozytorium ani konfiguracji frontendowej.
 `backend/.env.example` zawiera wyłącznie nazwy zmiennych i placeholdery.
 
+## Płatność Stripe
+
+Zalogowany użytkownik może rozpocząć jednorazową płatność kartą za Pro przez
+Stripe Checkout. Backend tworzy sesję za 25 PLN powiązaną z zalogowanym kontem;
+klucz Stripe nie trafia do przeglądarki. Ustaw w Render sekrety
+`STRIPE_SECRET_KEY` oraz `STRIPE_WEBHOOK_SECRET`, a `PUBLIC_APP_URL` ustaw na
+HTTPS-owy adres frontendu z poprawną ścieżką, np.
+`https://wokthyu.github.io/7/` albo `https://www.ahmed24.com/`. Adres ten musi
+być również ujęty w `ALLOWED_ORIGINS`.
+
+W panelu Stripe dodaj webhook kierujący na
+`https://<adres-api-render>/api/stripe/webhook` i włącz zdarzenie
+`checkout.session.completed`. Wartość podpisu endpointu (`whsec_…`) ustaw jako
+`STRIPE_WEBHOOK_SECRET`; używaj klucza live wyłącznie po skonfigurowaniu konta
+Stripe i webhooka produkcyjnego. Backend weryfikuje podpis webhooka, kwotę,
+walutę, sesję i powiązanie z użytkownikiem, a następnie aktywuje Pro; sam powrót
+z Checkout nigdy nie odblokowuje funkcji. PostgreSQL trwale przechowuje sesję
+płatności oraz identyfikatory odebranych webhooków. Przelew ręczny pozostaje
+dostępną alternatywą, ale użytkownik może mieć tylko jedną oczekującą metodę
+płatności na raz.
+
 Testy backendu uruchomisz w katalogu `backend` poleceniami `npm install` i
 `npm test`; workflow GitHub Actions uruchamia je automatycznie dla zmian API.
 
-Google sign-in uwierzytelnia konto aplikacji; nie przejmuje sesji ani abonamentu
-z konsumenckiej aplikacji Gemini. Gemini API używa serwerowego klucza
-`GEMINI_API_KEY`; każde konto ma limit 30 zapytań na godzinę.
+Gemini działa bez logowania. API używa serwerowego klucza `GEMINI_API_KEY`;
+anonimowe zapytania są limitowane do 30 na godzinę z jednego adresu sieciowego.
+Serwer zapisuje w PostgreSQL wyłącznie HMAC adresu IP, licznik i godzinę limitu,
+a stare liczniki usuwa po 24 godzinach. Google sign-in uwierzytelnia konto
+aplikacji wyłącznie dla synchronizacji Pro; nie przejmuje sesji ani abonamentu
+z konsumenckiej aplikacji Gemini.
 
-## Ręczna weryfikacja Pro
+## Dostęp Pro i przelew ręczny
 
-Własne dane są funkcją Pro za jednorazowe 25 PLN. Aplikacja wyświetla tytuł
-przelewu i dane właściciela; po ręcznym potwierdzeniu płatności właściciel
-tworzy jednorazowy kod przez chroniony endpoint administratora
-`POST /api/admin/pro-requests/:requestId/confirm`. Odpowiedź zawiera kod
-pokazywany tylko administratorowi — należy przekazać go użytkownikowi ręcznie.
-Kod może odblokować tylko konto Google, dla którego utworzono zgłoszenie;
-backend oznacza go jako wykorzystany i trwale zapisuje uprawnienie Pro.
-Samo kliknięcie przycisku ani powrót z płatności nie odblokowuje funkcji.
+Własne dane można bezpłatnie edytować i zapisywać lokalnie na urządzeniu, bez
+konta. Synchronizacja w chmurze jest opcjonalną funkcją Pro za jednorazowe
+25 PLN. Płatność można wykonać przez Stripe Checkout albo przelewem. Stripe
+aktywuje Pro po potwierdzonym webhooku; przelew wymaga ręcznego potwierdzenia,
+po którym właściciel tworzy jednorazowy kod przez chroniony
+endpoint administratora `POST /api/admin/pro-requests/:requestId/confirm`.
+Odpowiedź zawiera kod pokazywany tylko administratorowi — należy przekazać go
+użytkownikowi ręcznie. Kod może odblokować tylko konto Google, dla którego
+utworzono zgłoszenie; backend oznacza go jako wykorzystany i trwale zapisuje
+uprawnienie Pro. Samo kliknięcie przycisku ani powrót z płatności nie
+odblokowuje synchronizacji.
 
 Administrator może odrzucić zgłoszenie przez
 `POST /api/admin/pro-requests/:requestId/deny`. Jeśli odpowiedź z kodem
