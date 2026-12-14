@@ -185,6 +185,30 @@
         }
     }
 
+    async function startStripeCheckout() {
+        if (!user || !getToken()) {
+            openAccountModal();
+            setStatus("proAccessStatus", "Zaloguj się, aby rozpocząć bezpieczną płatność Stripe.");
+            return;
+        }
+        const button = document.getElementById("stripeProPaymentBtn");
+        if (button) button.disabled = true;
+        try {
+            const result = await readJson(await apiFetch("/api/pro/stripe-checkout", {
+                method: "POST",
+                body: JSON.stringify({})
+            }));
+            const checkoutUrl = new URL(result.url);
+            if (checkoutUrl.protocol !== "https:" || checkoutUrl.hostname !== "checkout.stripe.com") {
+                throw new Error("Serwer zwrócił nieprawidłowy adres płatności Stripe.");
+            }
+            window.location.assign(checkoutUrl.href);
+        } catch (error) {
+            setStatus("proAccessStatus", error.message);
+            if (button) button.disabled = false;
+        }
+    }
+
     async function redeemCode() {
         if (!user) {
             openAccountModal();
@@ -241,6 +265,7 @@
         redeemCode,
         renderGoogleButton,
         requestPayment,
+        startStripeCheckout,
         saveUserData,
         signOut
     };
@@ -255,6 +280,7 @@
             document.getElementById("proAccessModal")?.classList.add("hidden");
         });
         document.getElementById("requestProPaymentBtn")?.addEventListener("click", requestPayment);
+        document.getElementById("stripeProPaymentBtn")?.addEventListener("click", startStripeCheckout);
         document.getElementById("redeemProCodeBtn")?.addEventListener("click", redeemCode);
         document.getElementById("signOutGoogleBtn")?.addEventListener("click", signOut);
         document.getElementById("openAccountFromProBtn")?.addEventListener("click", openAccountModal);
@@ -266,5 +292,28 @@
         });
         loadGoogleIdentity();
         refreshAccount();
+        const paymentReturn = new URLSearchParams(window.location.search).get("pro_payment");
+        if (paymentReturn === "success" || paymentReturn === "cancel") {
+            const returnUrl = new URL(window.location.href);
+            returnUrl.searchParams.delete("pro_payment");
+            window.history.replaceState(null, "", returnUrl);
+            openProModal();
+            if (paymentReturn === "cancel") {
+                setStatus("proAccessStatus", "Płatność Stripe została anulowana. Możesz spróbować ponownie.");
+            } else {
+                setStatus("proAccessStatus", "Płatność zakończona. Oczekuję na bezpieczne potwierdzenie Stripe…");
+                (async () => {
+                    for (let attempt = 0; attempt < 8; attempt += 1) {
+                        await refreshAccount();
+                        if (hasPro) {
+                            setStatus("proAccessStatus", "Płatność potwierdzona. Synchronizacja Pro jest aktywna.");
+                            return;
+                        }
+                        await new Promise(resolve => setTimeout(resolve, 1500));
+                    }
+                    setStatus("proAccessStatus", "Płatność oczekuje na potwierdzenie. Odśwież konto za chwilę; nie ponawiaj płatności.");
+                })();
+            }
+        }
     });
 })();

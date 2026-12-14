@@ -8,6 +8,8 @@ const PORT = Number(process.env.PORT || 10000);
 const MAX_GEMINI_REQUESTS_PER_HOUR = 30;
 const PAYMENT_AMOUNT_PLN = 25;
 const PAYMENT_TITLE = "Kupuję i Płacę za Dostęp Do wersji Pro";
+const STRIPE_CHECKOUT_SESSION_LIFETIME_SECONDS = 60 * 60;
+const STRIPE_SIGNATURE_TOLERANCE_SECONDS = 300;
 
 function hash(value) {
     return crypto.createHash("sha256").update(value).digest("hex");
@@ -57,12 +59,28 @@ function createSchema(pool) {
             user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
             amount_pln INTEGER NOT NULL CHECK (amount_pln = 25),
             payment_title TEXT NOT NULL,
+            payment_method TEXT NOT NULL DEFAULT 'transfer' CHECK (payment_method IN ('transfer', 'stripe')),
+            stripe_checkout_session_id TEXT,
+            stripe_checkout_attempt INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL CHECK (status IN ('pending', 'confirmed', 'denied')),
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             confirmed_at TIMESTAMPTZ
         );
+        ALTER TABLE pro_requests
+            ADD COLUMN IF NOT EXISTS payment_method TEXT NOT NULL DEFAULT 'transfer'
+            CHECK (payment_method IN ('transfer', 'stripe'));
+        ALTER TABLE pro_requests
+            ADD COLUMN IF NOT EXISTS stripe_checkout_session_id TEXT;
+        ALTER TABLE pro_requests
+            ADD COLUMN IF NOT EXISTS stripe_checkout_attempt INTEGER NOT NULL DEFAULT 0;
         CREATE UNIQUE INDEX IF NOT EXISTS pro_one_pending_request_per_user
             ON pro_requests(user_id) WHERE status = 'pending';
+        CREATE UNIQUE INDEX IF NOT EXISTS pro_stripe_checkout_session_idx
+            ON pro_requests(stripe_checkout_session_id) WHERE stripe_checkout_session_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+            event_id TEXT PRIMARY KEY,
+            received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
         CREATE TABLE IF NOT EXISTS pro_codes (
             code_hash TEXT PRIMARY KEY,
             request_id TEXT NOT NULL UNIQUE REFERENCES pro_requests(id),
@@ -102,6 +120,15 @@ function safeEqual(left, right) {
     return leftBuffer.length === rightBuffer.length && crypto.timingSafeEqual(leftBuffer, rightBuffer);
 }
 
+function isStripeCheckoutUrl(value) {
+    try {
+        const url = new URL(value);
+        return url.protocol === "https:" && url.hostname === "checkout.stripe.com";
+    } catch (_error) {
+        return false;
+    }
+}
+
 function createApp({
     pool,
     googleClient,
@@ -110,6 +137,10 @@ function createApp({
     geminiApiKey,
     geminiModel,
     geminiFetch = globalThis.fetch,
+    stripeSecretKey = "",
+    stripeWebhookSecret = "",
+    publicAppUrl = "",
+    stripeFetch = globalThis.fetch,
     adminApiToken = ""
 }) {
     const app = express();
@@ -137,6 +168,95 @@ function createApp({
         if (req.method === "OPTIONS") return res.sendStatus(204);
         next();
     });
+    app.post("/api/stripe/webhook", express.raw({ type: "application/json", limit: "1mb" }), asyncRoute(async (req, res) => {
+        if (!stripeWebhookSecret) return res.status(503).json({ error: "Webhook Stripe nie jest skonfigurowany." });
+        const signatureHeader = req.get("Stripe-Signature") || "";
+        const signatureParts = signatureHeader.split(",").map(part =>
+            part.split("=", 2).map(value => value.trim())
+        );
+        const timestamp = signatureParts.find(([key]) => key === "t")?.[1];
+        const signatures = signatureParts.filter(([key]) => key === "v1").map(([, value]) => value);
+        const timestampNumber = Number(timestamp);
+        if (!Number.isInteger(timestampNumber) ||
+            Math.abs(Date.now() / 1000 - timestampNumber) > STRIPE_SIGNATURE_TOLERANCE_SECONDS ||
+            !signatures.length ||
+            !Buffer.isBuffer(req.body)) {
+            return res.status(400).json({ error: "Nieprawidłowy podpis webhooka Stripe." });
+        }
+
+        const expectedSignature = crypto
+            .createHmac("sha256", stripeWebhookSecret)
+            .update(`${timestamp}.${req.body.toString("utf8")}`)
+            .digest("hex");
+        const validSignature = signatures.some(signature =>
+            /^[a-f0-9]{64}$/i.test(signature) && safeEqual(signature, expectedSignature)
+        );
+        if (!validSignature) return res.status(400).json({ error: "Nieprawidłowy podpis webhooka Stripe." });
+
+        let event;
+        try {
+            event = JSON.parse(req.body.toString("utf8"));
+        } catch (_error) {
+            return res.status(400).json({ error: "Webhook Stripe zawiera nieprawidłowy JSON." });
+        }
+        if (typeof event.id !== "string" || !event.id.startsWith("evt_")) {
+            return res.status(400).json({ error: "Webhook Stripe nie zawiera prawidłowego identyfikatora zdarzenia." });
+        }
+        if (event.type !== "checkout.session.completed") return res.json({ received: true });
+
+        const checkout = event.data?.object;
+        const requestId = checkout?.metadata?.request_id;
+        const userId = checkout?.metadata?.user_id;
+        const isPaidProCheckout = checkout?.object === "checkout.session" &&
+            checkout.mode === "payment" &&
+            checkout.payment_status === "paid" &&
+            checkout.amount_total === PAYMENT_AMOUNT_PLN * 100 &&
+            checkout.currency === "pln" &&
+            typeof requestId === "string" &&
+            typeof userId === "string" &&
+            checkout.client_reference_id === requestId;
+        if (!isPaidProCheckout) return res.json({ received: true });
+
+        const client = await pool.connect();
+        try {
+            await client.query("BEGIN");
+            const eventResult = await client.query(
+                `INSERT INTO stripe_webhook_events (event_id)
+                 VALUES ($1) ON CONFLICT DO NOTHING RETURNING event_id`,
+                [event.id]
+            );
+            if (!eventResult.rows[0]) {
+                await client.query("COMMIT");
+                return res.json({ received: true });
+            }
+            const requestResult = await client.query(
+                `SELECT id, user_id, status FROM pro_requests
+                 WHERE id = $1 AND user_id = $2 AND payment_method = 'stripe'
+                   AND stripe_checkout_session_id = $3
+                 FOR UPDATE`,
+                [requestId, userId, checkout.id]
+            );
+            const paymentRequest = requestResult.rows[0];
+            if (paymentRequest?.status === "pending") {
+                await client.query(
+                    `UPDATE pro_requests SET status = 'confirmed', confirmed_at = NOW() WHERE id = $1`,
+                    [paymentRequest.id]
+                );
+                await client.query(
+                    `UPDATE app_users SET is_pro = TRUE, updated_at = NOW() WHERE id = $1`,
+                    [paymentRequest.user_id]
+                );
+            }
+            await client.query("COMMIT");
+            res.json({ received: true });
+        } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+        } finally {
+            client.release();
+        }
+    }));
+
     app.use(express.json({ limit: "4mb", strict: true }));
 
     const requireAuth = asyncRoute(async (req, res, next) => {
@@ -325,10 +445,16 @@ function createApp({
     }));
 
     app.post("/api/pro/requests", requireAuth, asyncRoute(async (req, res) => {
+        if (req.auth.user.isPro) {
+            return res.status(409).json({ error: "Synchronizacja Pro jest już aktywna na tym koncie." });
+        }
         const existing = await pool.query(
-            `SELECT id FROM pro_requests WHERE user_id = $1 AND status = 'pending'`,
+            `SELECT id, payment_method FROM pro_requests WHERE user_id = $1 AND status = 'pending'`,
             [req.auth.user.id]
         );
+        if (existing.rows[0]?.payment_method === "stripe") {
+            return res.status(409).json({ error: "Masz już płatność Stripe w toku. Dokończ ją lub poczekaj na jej wygaśnięcie." });
+        }
         if (existing.rows[0]) return res.status(200).json({ requestId: existing.rows[0].id });
 
         const requestId = crypto.randomUUID();
@@ -346,6 +472,159 @@ function createApp({
         );
         if (!pending.rows[0]) throw new Error("Unable to create Pro payment request.");
         res.status(200).json({ requestId: pending.rows[0].id });
+    }));
+
+    app.post("/api/pro/stripe-checkout", requireAuth, asyncRoute(async (req, res) => {
+        if (!stripeSecretKey || !stripeWebhookSecret) {
+            return res.status(503).json({ error: "Płatności Stripe nie są jeszcze skonfigurowane." });
+        }
+        if (!publicAppUrl) {
+            return res.status(503).json({ error: "Adres powrotu aplikacji po płatności nie jest skonfigurowany." });
+        }
+        if (req.auth.user.isPro) {
+            return res.status(409).json({ error: "Synchronizacja Pro jest już aktywna na tym koncie." });
+        }
+
+        const returnUrl = new URL(publicAppUrl);
+        if (!["https:", "http:"].includes(returnUrl.protocol) ||
+            (process.env.NODE_ENV === "production" && returnUrl.protocol !== "https:") ||
+            !origins.has(returnUrl.origin)) {
+            return res.status(503).json({ error: "Adres powrotu aplikacji musi być HTTPS i należeć do dozwolonych źródeł." });
+        }
+        returnUrl.searchParams.set("pro_payment", "success");
+        const successUrl = returnUrl.toString();
+        returnUrl.searchParams.set("pro_payment", "cancel");
+        const cancelUrl = returnUrl.toString();
+
+        const client = await pool.connect();
+        let requestId;
+        let checkoutUrl;
+        try {
+            await client.query("BEGIN");
+            const pendingResult = await client.query(
+                `SELECT id, payment_method, stripe_checkout_session_id, stripe_checkout_attempt
+                 FROM pro_requests WHERE user_id = $1 AND status = 'pending' FOR UPDATE`,
+                [req.auth.user.id]
+            );
+            let paymentRequest = pendingResult.rows[0];
+            if (paymentRequest?.payment_method === "transfer") {
+                await client.query("ROLLBACK");
+                return res.status(409).json({ error: "Masz już zgłoszony przelew ręczny. Poczekaj na jego rozpatrzenie przed rozpoczęciem płatności Stripe." });
+            }
+            if (!paymentRequest) {
+                requestId = crypto.randomUUID();
+                const created = await client.query(
+                    `INSERT INTO pro_requests (id, user_id, amount_pln, payment_title, payment_method, status)
+                     VALUES ($1, $2, $3, $4, 'stripe', 'pending')
+                     ON CONFLICT DO NOTHING
+                     RETURNING id, payment_method, stripe_checkout_session_id, stripe_checkout_attempt`,
+                    [requestId, req.auth.user.id, PAYMENT_AMOUNT_PLN, PAYMENT_TITLE]
+                );
+                paymentRequest = created.rows[0];
+                if (!paymentRequest) {
+                    await client.query("ROLLBACK");
+                    return res.status(409).json({ error: "Inna płatność jest już w toku. Odśwież stronę i spróbuj ponownie." });
+                }
+            }
+            requestId = paymentRequest.id;
+
+            if (paymentRequest.stripe_checkout_session_id) {
+                let existingResponse;
+                try {
+                    existingResponse = await stripeFetch(
+                        `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(paymentRequest.stripe_checkout_session_id)}`,
+                        { headers: { Authorization: `Bearer ${stripeSecretKey}` }, signal: AbortSignal.timeout(15000) }
+                    );
+                } catch (_error) {
+                    await client.query("ROLLBACK");
+                    return res.status(502).json({ error: "Nie udało się połączyć ze Stripe." });
+                }
+                if (!existingResponse.ok) {
+                    await client.query("ROLLBACK");
+                    return res.status(502).json({ error: "Nie udało się sprawdzić istniejącej sesji płatności Stripe." });
+                }
+                let existingSession;
+                try {
+                    existingSession = await existingResponse.json();
+                } catch (_error) {
+                    await client.query("ROLLBACK");
+                    return res.status(502).json({ error: "Stripe zwrócił nieprawidłową sesję płatności." });
+                }
+                if (existingSession.status === "open" && isStripeCheckoutUrl(existingSession.url)) {
+                    checkoutUrl = existingSession.url;
+                    await client.query("COMMIT");
+                    return res.json({ url: checkoutUrl });
+                }
+                if (existingSession.status !== "expired") {
+                    await client.query("ROLLBACK");
+                    return res.status(409).json({ error: "Płatność jest już przetwarzana. Odśwież konto za chwilę." });
+                }
+            }
+
+            const attempt = Number(paymentRequest.stripe_checkout_attempt || 0) + 1;
+            const form = new URLSearchParams({
+                mode: "payment",
+                "payment_method_types[0]": "card",
+                "line_items[0][price_data][currency]": "pln",
+                "line_items[0][price_data][unit_amount]": String(PAYMENT_AMOUNT_PLN * 100),
+                "line_items[0][price_data][product_data][name]": "Synchronizacja Chronomatrycy Pro",
+                "line_items[0][price_data][product_data][description]": "Jednorazowy dostęp Pro do synchronizacji własnych danych.",
+                "line_items[0][quantity]": "1",
+                success_url: successUrl,
+                cancel_url: cancelUrl,
+                customer_email: req.auth.user.email,
+                client_reference_id: requestId,
+                "metadata[request_id]": requestId,
+                "metadata[user_id]": String(req.auth.user.id),
+                "metadata[payment_title]": PAYMENT_TITLE,
+                expires_at: String(Math.floor(Date.now() / 1000) + STRIPE_CHECKOUT_SESSION_LIFETIME_SECONDS)
+            });
+            let stripeResponse;
+            try {
+                stripeResponse = await stripeFetch("https://api.stripe.com/v1/checkout/sessions", {
+                    method: "POST",
+                    headers: {
+                        Authorization: `Bearer ${stripeSecretKey}`,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Idempotency-Key": `pro-checkout-${requestId}-${attempt}`
+                    },
+                    body: form,
+                    signal: AbortSignal.timeout(15000)
+                });
+            } catch (_error) {
+                await client.query("ROLLBACK");
+                return res.status(502).json({ error: "Nie udało się połączyć ze Stripe." });
+            }
+            if (!stripeResponse.ok) {
+                await client.query("ROLLBACK");
+                return res.status(502).json({ error: "Stripe nie mógł utworzyć sesji płatności." });
+            }
+            let session;
+            try {
+                session = await stripeResponse.json();
+            } catch (_error) {
+                await client.query("ROLLBACK");
+                return res.status(502).json({ error: "Stripe zwrócił nieprawidłową sesję płatności." });
+            }
+            if (!session.id || !isStripeCheckoutUrl(session.url) || session.mode !== "payment" || session.amount_total !== PAYMENT_AMOUNT_PLN * 100 || session.currency !== "pln") {
+                await client.query("ROLLBACK");
+                return res.status(502).json({ error: "Stripe zwrócił nieprawidłową sesję płatności." });
+            }
+            await client.query(
+                `UPDATE pro_requests
+                 SET stripe_checkout_session_id = $2, stripe_checkout_attempt = $3
+                 WHERE id = $1 AND status = 'pending'`,
+                [requestId, session.id, attempt]
+            );
+            checkoutUrl = session.url;
+            await client.query("COMMIT");
+        } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+        } finally {
+            client.release();
+        }
+        res.json({ url: checkoutUrl });
     }));
 
     app.post("/api/pro/redeem", requireAuth, asyncRoute(async (req, res) => {
